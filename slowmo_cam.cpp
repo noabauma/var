@@ -192,6 +192,7 @@ struct Cfg {
                                        // local reverse proxy / ssh tunnel
     int http_fps = 30;            // default live-stream rate served to browsers
     std::string scores_script = "~/src/var/score_function/compute_scores.py";
+    std::string speed_script = "~/src/var/speed/ball_speed.py"; // "" = off
     std::string scores_file;      // tournament state; default <out_dir>/tournament.tsv
     bool no_scores = false;       // disable the web scoreboard
 
@@ -262,6 +263,7 @@ static bool parse_args(int argc, char **argv, Cfg &cfg) {
         else if (a == "--bind") { if (!(v = need(i))) return false; cfg.http_bind = v; }
         else if (a == "--http-fps") { if (!(v = need(i))) return false; cfg.http_fps = atoi(v); }
         else if (a == "--scores-script") { if (!(v = need(i))) return false; cfg.scores_script = v; }
+        else if (a == "--speed-script") { if (!(v = need(i))) return false; cfg.speed_script = v; }
         else if (a == "--scores-file") { if (!(v = need(i))) return false; cfg.scores_file = v; }
         else if (a == "--no-scores") cfg.no_scores = true;
         else if (a == "--help" || a == "-h") { usage(argv[0]); exit(0); }
@@ -270,6 +272,7 @@ static bool parse_args(int argc, char **argv, Cfg &cfg) {
     cfg.out_dir = expand_home(cfg.out_dir);
     cfg.scores_script = expand_home(cfg.scores_script);
     cfg.scores_file = expand_home(cfg.scores_file);
+    cfg.speed_script = expand_home(cfg.speed_script);
     if (cfg.scores_file.empty()) cfg.scores_file = cfg.out_dir + "/tournament.tsv";
     if (cfg.width <= 0 || cfg.height <= 0 || cfg.capture_fps <= 0 ||
         cfg.playback_fps <= 0 || cfg.buffer_seconds <= 0) {
@@ -364,6 +367,7 @@ struct Shared {
     MessageQueue msgs;
     ScoreBoard *scores = nullptr; // web scoreboard (null = disabled)
     BetBoard *bets = nullptr;     // virtual betting (null = disabled)
+    struct KnockoutBoard *ko = nullptr; // top-8 bracket (null = disabled)
     Transcoder *xcode = nullptr;  // background MP4 conversion (null = off)
 
     // live-match state, published by the CV referee (referee/referee.py)
@@ -380,7 +384,7 @@ struct Shared {
     }
     std::atomic<bool> alive{true};
     std::atomic<bool> cam_ok{false};      // camera currently streaming
-    std::atomic<bool> cam_enabled{true};  // web privacy switch (OFF = no capture)
+    std::atomic<bool> cam_enabled{true};  // privacy switch (OFF = frames discarded)
     std::atomic<int> viewers{0};     // browsers currently receiving video
     std::atomic<bool> save_busy{false};
     std::atomic<bool> interactive{false};
@@ -854,12 +858,35 @@ static bool safe_clip_name(const std::string &n) {
     return n.find("..") == std::string::npos;
 }
 
+// ball_speed.py leaves a "<clip>.speed.json" verdict next to each analyzed
+// clip (goal yes/no + shot speed); it travels with the clip through rename/
+// delete/prune and is embedded verbatim in the /recordings JSON.
+static std::string sidecar_of(const std::string &clip_path) {
+    size_t dot = clip_path.rfind('.');
+    if (dot == std::string::npos) return clip_path + ".speed.json";
+    return clip_path.substr(0, dot) + ".speed.json";
+}
+
+static std::string read_small_json(const std::string &path, size_t cap = 4096) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return "";
+    std::string s(cap, 0);
+    size_t n = std::fread(&s[0], 1, cap, f);
+    std::fclose(f);
+    s.resize(n);
+    // embedded verbatim into our own JSON: only accept a complete object
+    if (n == 0 || n == cap || s[0] != '{' || s[s.size() - 1] != '}')
+        return "";
+    return s;
+}
+
 struct ClipInfo {
     std::string name;
     uint32_t frames = 0, fps = 0;
     uint64_t bytes = 0;
     time_t mtime = 0;
     bool kept = false; // renamed -> out of prune_clips' reach
+    std::string speed; // raw <clip>.speed.json content ("" = not analyzed)
 };
 
 // Every *.avi in out_dir, newest first (for the web recordings panel).
@@ -887,6 +914,7 @@ static std::vector<ClipInfo> list_clips(const Cfg &cfg) {
             std::string err;
             if (r.open(full, err)) { ci.frames = r.frames; ci.fps = r.fps; }
         }
+        ci.speed = read_small_json(sidecar_of(full));
         out.push_back(std::move(ci));
     }
     closedir(d);
@@ -912,8 +940,10 @@ static void prune_clips(const Cfg &cfg, Shared *sh) {
     if ((int)clips.size() <= cfg.max_clips) return;
     std::sort(clips.begin(), clips.end());
     size_t doomed = clips.size() - (size_t)cfg.max_clips;
-    for (size_t i = 0; i < doomed; i++)
+    for (size_t i = 0; i < doomed; i++) {
         unlink((cfg.out_dir + "/" + clips[i]).c_str());
+        unlink(sidecar_of(cfg.out_dir + "/" + clips[i]).c_str());
+    }
     char msg[96];
     std::snprintf(msg, sizeof msg, "pruned %zu old clip%s (keeping newest %d)",
                   doomed, doomed == 1 ? "" : "s", cfg.max_clips);
@@ -931,15 +961,27 @@ struct Transcoder {
     std::condition_variable cv;
     std::deque<std::string> q;
     std::thread worker;
-    std::atomic<pid_t> cur{-1}; // in-flight ffmpeg, killed on shutdown
+    std::atomic<pid_t> cur{-1}; // in-flight ffmpeg/analyzer, killed on shutdown
     Shared *sh = nullptr;
+    std::string speed_script; // ball_speed.py, run after each conversion
+    double last_enqueue = 0;  // guarded by m
 
     void enqueue(const std::string &avi_path) {
         {
             std::lock_guard<std::mutex> lk(m);
             q.push_back(avi_path);
+            last_enqueue = now_mono();
         }
         cv.notify_one();
+    }
+
+    // People save a clip to WATCH it right away — heavy background disk
+    // work (the color clips are ~170MB) must never fight that. Hold work
+    // while a save is writing and for a grace minute after the newest
+    // save, unless a backlog piles up.
+    bool clear_to_work() {
+        if (sh->save_busy) return false;
+        return now_mono() - last_enqueue > 60.0 || q.size() > 2;
     }
 
     void start(Shared *s) {
@@ -967,16 +1009,25 @@ struct Transcoder {
                     return !q.empty() || !sh->alive;
                 });
                 if (!sh->alive) return;
-                if (q.empty()) continue;
+                if (q.empty() || !clear_to_work()) continue;
                 src = q.front();
                 q.pop_front();
             }
-            if (access(src.c_str(), F_OK) != 0 || !has_ext(src, ".avi"))
+            if (access(src.c_str(), F_OK) != 0)
+                continue;
+            if (has_ext(src, ".mp4")) { // analyze-only (startup backfill)
+                if (access(sidecar_of(src).c_str(), F_OK) != 0)
+                    analyze_speed(src);
+                continue;
+            }
+            if (!has_ext(src, ".avi"))
                 continue;
             std::string dst = src.substr(0, src.size() - 4) + ".mp4";
             if (access(dst.c_str(), F_OK) == 0) continue; // already converted
             std::string part = dst + ".part.mp4";
-            Child c = spawn({"nice", "-n", "10", "ffmpeg", "-y", "-v", "error",
+            // idle IO class: the SD card goes to live saves/replays first
+            Child c = spawn({"ionice", "-c", "3", "nice", "-n", "10",
+                             "ffmpeg", "-y", "-v", "error",
                              "-i", src, "-c:v", "h264_v4l2m2m", "-b:v", "4M",
                              "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                              part},
@@ -994,14 +1045,45 @@ struct Transcoder {
                 unlink(src.c_str());
                 std::snprintf(msg, sizeof msg, "converted %s (%.1f MB)",
                               basename_of(dst).c_str(), pst.st_size / 1e6);
-            } else {
-                unlink(part.c_str());
-                std::snprintf(msg, sizeof msg,
-                              "transcode failed for %s — keeping the AVI",
-                              basename_of(src).c_str());
+                sh->msgs.push(msg);
+                analyze_speed(dst);
+                continue;
             }
+            unlink(part.c_str());
+            std::snprintf(msg, sizeof msg,
+                          "transcode failed for %s — keeping the AVI",
+                          basename_of(src).c_str());
             sh->msgs.push(msg);
         }
+    }
+
+    // Was that a goal, and how fast? Runs ball_speed.py on the finished MP4
+    // (~40s at nice 19, serialized on this worker) which writes the
+    // <clip>.speed.json sidecar the web player reads.
+    void analyze_speed(const std::string &mp4) {
+        if (speed_script.empty()) return;
+        Child a = spawn({"ionice", "-c", "3", "nice", "-n", "19", "python3",
+                         speed_script, "analyze", mp4},
+                        false, true);
+        if (a.pid < 0) return;
+        cur = a.pid;
+        int st = 0;
+        waitpid(a.pid, &st, 0);
+        cur = -1;
+        if (!sh->alive) return;
+        std::string sc = read_small_json(sidecar_of(mp4));
+        char msg[192];
+        if (sc.find("\"goal\": true") != std::string::npos) {
+            double kmh = 0;
+            size_t p = sc.find("\"speed_kmh\":");
+            if (p != std::string::npos) kmh = atof(sc.c_str() + p + 12);
+            std::snprintf(msg, sizeof msg, "GOAL in %s — shot at %.1f km/h",
+                          basename_of(mp4).c_str(), kmh);
+        } else {
+            std::snprintf(msg, sizeof msg, "%s: no goal detected",
+                          basename_of(mp4).c_str());
+        }
+        sh->msgs.push(msg);
     }
 };
 
@@ -1162,7 +1244,14 @@ static bool v4l2_capture_once(const Cfg &cfg, Shared *sh, std::string &err) {
 
     uint32_t expected_seq = 0;
     bool have_seq = false;
-    while (sh->alive && !g_stop && sh->cam_enabled) {
+    // NOTE: the privacy switch does NOT end this loop. The AR0234's USB
+    // bridge can come back from a V4L2 close+reopen as a zombie (accepts
+    // every command, streams nothing) and a USB reset of that zombie can
+    // oops the kernel — so the device stays open and streaming, and OFF
+    // simply discards every frame right here in the loop (nothing is
+    // stored, served or savable; the ring is wiped by the /camera handler).
+    double last_frame = now_mono(); // zombie watchdog (see below)
+    while (sh->alive && !g_stop) {
         pollfd p{fd, POLLIN, 0};
         int r = poll(&p, 1, 200);
         if (r < 0) {
@@ -1170,7 +1259,16 @@ static bool v4l2_capture_once(const Cfg &cfg, Shared *sh, std::string &err) {
             err = errno_str("poll(camera)");
             break;
         }
-        if (r == 0) continue;
+        if (r == 0) {
+            // the AR0234's bridge can spontaneously go zombie: negotiated,
+            // "streaming", delivering nothing. Bail out so the supervisor
+            // reopens the device (retrying every 2s until frames flow).
+            if (now_mono() - last_frame > 8.0) {
+                err = "camera delivered no frames for 8s (zombie) — reopening";
+                break;
+            }
+            continue;
+        }
 
         v4l2_buffer b{};
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1192,7 +1290,10 @@ static bool v4l2_capture_once(const Cfg &cfg, Shared *sh, std::string &err) {
                 sh->drops += b.sequence - expected_seq;
             expected_seq = b.sequence + 1;
             have_seq = true;
+        } else if (!sh->cam_enabled) {
+            have_seq = false; // discard mode: don't count the gap as drops
         }
+        last_frame = now_mono(); // any dequeued buffer counts as life
         bool qbuf_ok = xioctl(fd, VIDIOC_QBUF, &b) == 0;
         INSTRUMENTATION_MARK_RESET(TR_CH_CAPTURE);
         if (!qbuf_ok) {
@@ -1213,20 +1314,10 @@ static void v4l2_capture_thread(Cfg cfg, Shared *sh) {
     TrThreadGuard tr_guard;
     bool announced = false;
     while (sh->alive && !g_stop) {
-        if (!sh->cam_enabled) { // privacy switch: device stays closed
-            poll(nullptr, 0, 100);
-            continue;
-        }
         std::string err;
         bool clean = v4l2_capture_once(cfg, sh, err);
         bool was_streaming = sh->cam_ok.exchange(false);
-        if (clean) {
-            if (!sh->cam_enabled && sh->alive && !g_stop) {
-                sh->ring.clear(); // capture has stopped: no frame can slip in
-                continue;         // paused — wait for the switch
-            }
-            break; // shutdown
-        }
+        if (clean) break; // only a shutdown ends a session cleanly now
         if (was_streaming || !announced) {
             sh->msgs.push("camera unavailable (" + err +
                           ") — retrying every 2 s; the web page stays up");
@@ -1388,11 +1479,14 @@ struct ScoreBoard {
     // per team: player 1, player 2, reserve — any slot may be empty
     std::vector<std::array<std::string, 3>> players;
     std::vector<Match> matches;
-    std::vector<double> cache_bias, cache_plain; // per-team; empty = stale
+    std::vector<double> cache_bias, cache_plain, cache_wbias; // empty = stale
     std::string cache_err;
     uint64_t mutations = 0;                  // bumped on every accepted change
     uint64_t hist_stamp = (uint64_t)-1;      // mutations value hist was built at
+    std::string impact_cache;                // leave-one-out impacts JSON
+    uint64_t impact_stamp = (uint64_t)-1;    // mutations value it was built at
     std::vector<std::vector<double>> hist;   // bias scores after match 1..k
+    double weight_x = 1.0; // "weighted bias" hyperparameter x in [0, 10)
     double damping = 0.85; // PageRank d, set from the web slider; not
                            // persisted — a restart returns to the default
 
@@ -1438,12 +1532,14 @@ struct ScoreBoard {
     // best-of-three: a complete match is exactly 2-0 or 2-1 in games
     static bool bo3_ok(const std::vector<Game> &gs, int &wa, int &wb,
                        std::string &err) {
+        // flexible format: each game goes to whoever scored more (play to
+        // 10, to 7, or deuce — any non-tied score counts), and the match
+        // goes to whoever won more games
         wa = wb = 0;
         for (const auto &g : gs) (g.a > g.b ? wa : wb)++;
-        int hi = wa > wb ? wa : wb, lo = wa + wb - hi;
-        if (hi != 2 || lo > 1) {
-            err = "best-of-three: a match ends when a team wins its 2nd game "
-                  "— enter 2 or 3 games, e.g. 10-9, 10-4  or  10-1, 5-10, 10-9";
+        if (wa == wb) {
+            err = "a match cannot end tied — one team must win more games "
+                  "than the other, e.g. 10-9, 10-4  or  7-5, 4-7, 11-9";
             return false;
         }
         return true;
@@ -1654,21 +1750,42 @@ struct ScoreBoard {
         msgs.push("scoreboard: seeded demo tournament (last year's group A) -> " + file);
     }
 
+    // "weighted bias" edge weight of one match:
+    //   1 + x * |totals_winner - totals_loser| / (games * 10)
+    // The win itself always earns the base credit of 1 (a pure scale
+    // would cancel in the PageRank normalization); x in [0, 10) tunes
+    // how much extra a dominant goal difference adds on top (x = 0 is
+    // the plain binary matrix). A match without recorded game scores is
+    // just the base credit.
+    double weight_of(const Match &mt) const {
+        if (mt.games.empty()) return 1.0;
+        int ta = 0, tb = 0;
+        for (const auto &g : mt.games) { ta += g.a; tb += g.b; }
+        return 1.0 + weight_x * std::abs(ta - tb) / (mt.games.size() * 10.0);
+    }
+
     void recompute_locked() {
         cache_bias.clear();
         cache_plain.clear();
+        cache_wbias.clear();
         cache_err.clear();
         const size_t n = teams.size();
         if (n == 0) return;
         std::vector<double> M(n * n, 0.0); // M[i][j] = 1 if i won the match vs j
+        std::vector<double> W(n * n, 0.0); // goal-difference-weighted variant
         for (const auto &mt : matches) {
             int l = mt.winner == mt.a ? mt.b : mt.a;
             M[(size_t)mt.winner * n + l] += 1.0;
+            W[(size_t)mt.winner * n + l] += weight_of(mt);
         }
         std::string in = std::to_string(n);
         char num[32];
         for (size_t i = 0; i < n * n; i++) {
             std::snprintf(num, sizeof num, " %g", M[i]);
+            in += num;
+        }
+        for (size_t i = 0; i < n * n; i++) {
+            std::snprintf(num, sizeof num, " %g", W[i]);
             in += num;
         }
         in += "\n";
@@ -1681,15 +1798,17 @@ struct ScoreBoard {
         if (!script_ok) { cache_err = err; return; }
         const char *p = out.c_str();
         char *end;
-        for (size_t i = 0; i < 2 * n; i++) { // line 1 bias, line 2 classic
+        for (size_t i = 0; i < 3 * n; i++) { // bias, classic, weighted bias
             double v = strtod(p, &end);
             if (end == p) {
                 cache_err = "unexpected score script output";
                 cache_bias.clear();
                 cache_plain.clear();
+                cache_wbias.clear();
                 return;
             }
-            (i < n ? cache_bias : cache_plain).push_back(v);
+            (i < n ? cache_bias : i < 2 * n ? cache_plain : cache_wbias)
+                .push_back(v);
             p = end;
         }
     }
@@ -1697,7 +1816,8 @@ struct ScoreBoard {
     std::string scores_json() {
         std::lock_guard<std::mutex> lk(m);
         const size_t n = teams.size();
-        if (cache_bias.size() != n || cache_plain.size() != n) recompute_locked();
+        if (cache_bias.size() != n || cache_plain.size() != n ||
+            cache_wbias.size() != n) recompute_locked();
         if (!cache_err.empty()) {
             std::string j = "{\"ok\":false,\"error\":\"";
             json_escape(j, cache_err);
@@ -1711,8 +1831,9 @@ struct ScoreBoard {
         // teams in index order with both scores; the page sorts client-side,
         // so switching algorithms needs no server round-trip
         char buf[160];
-        std::snprintf(buf, sizeof buf, "{\"ok\":true,\"d\":%.4g,\"teams\":[",
-                      damping);
+        std::snprintf(buf, sizeof buf,
+                      "{\"ok\":true,\"d\":%.4g,\"x\":%.4g,\"teams\":[",
+                      damping, weight_x);
         std::string j = buf;
         for (size_t i = 0; i < n; i++) {
             if (i) j += ',';
@@ -1727,8 +1848,10 @@ struct ScoreBoard {
             }
             j += "]";
             std::snprintf(buf, sizeof buf,
-                          ",\"bias\":%.6f,\"plain\":%.6f,\"wins\":%d,\"losses\":%d}",
-                          cache_bias[i], cache_plain[i], wins[i], losses[i]);
+                          ",\"bias\":%.6f,\"plain\":%.6f,\"wbias\":%.6f,"
+                          "\"wins\":%d,\"losses\":%d}",
+                          cache_bias[i], cache_plain[i], cache_wbias[i],
+                          wins[i], losses[i]);
             j += buf;
         }
         j += "],\"matches\":[";
@@ -1863,6 +1986,24 @@ struct ScoreBoard {
     }
 
     // d < 1 keeps the power iteration convergent, hence the 0.99 cap
+    bool set_weight_x(const std::string &raw, std::string &err) {
+        char *end;
+        double v = strtod(raw.c_str(), &end);
+        if (end == raw.c_str() || *end != 0 || !(v >= 0.0 && v < 10.0)) {
+            err = "x must be a number in [0, 10)"; // 0 = plain binary edges
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(m);
+        if (v != weight_x) {
+            weight_x = v;
+            cache_bias.clear();
+            cache_plain.clear();
+            cache_wbias.clear();
+            mutations++; // the weighted ranking and its impacts depend on x
+        }
+        return true;
+    }
+
     bool set_damping(const std::string &raw, std::string &err) {
         char *end;
         double v = strtod(raw.c_str(), &end);
@@ -1942,6 +2083,97 @@ struct ScoreBoard {
             j += ']';
         }
         return j + "]}";
+    }
+
+    // current top-k team names by bias score (ties broken by name), for
+    // seeding the knockout bracket; empty on scorer errors
+    std::vector<std::string> top_names(size_t k) {
+        std::lock_guard<std::mutex> lk(m);
+        const size_t n = teams.size();
+        if (cache_bias.size() != n || cache_plain.size() != n ||
+            cache_wbias.size() != n) recompute_locked();
+        if (!cache_err.empty() || cache_bias.size() != n || n < k) return {};
+        std::vector<size_t> idx(n);
+        for (size_t i = 0; i < n; i++) idx[i] = i;
+        std::sort(idx.begin(), idx.end(), [&](size_t x, size_t y) {
+            if (cache_bias[x] != cache_bias[y])
+                return cache_bias[x] > cache_bias[y];
+            return teams[x] < teams[y];
+        });
+        std::vector<std::string> out;
+        for (size_t i = 0; i < k; i++) out.push_back(teams[idx[i]]);
+        return out;
+    }
+
+    // Leave-one-out impact of every match on the BIAS scores: for each
+    // match, the bias PageRank is recomputed WITHOUT it — dw is what the
+    // win adds to the winner and dl what the loss does to the loser,
+    // versus a tournament in which that match never happened. (With the
+    // participation baseline, dl can come out positive: playing and
+    // losing may still beat not playing.) Cached until the next mutation.
+    std::string impact_json() {
+        std::lock_guard<std::mutex> lk(m);
+        const size_t n = teams.size();
+        const size_t S = matches.size();
+        if (n == 0 || S == 0) return "{\"ok\":true,\"impacts\":[]}";
+        if (impact_stamp != mutations) {
+            std::string in = "L " + std::to_string(S) + " " +
+                             std::to_string(n);
+            std::vector<double> M(n * n, 0.0), W(n * n, 0.0);
+            for (const auto &mt : matches) {
+                int l = mt.winner == mt.a ? mt.b : mt.a;
+                M[(size_t)mt.winner * n + l] += 1.0;
+                W[(size_t)mt.winner * n + l] += weight_of(mt);
+            }
+            char num[64];
+            for (size_t i = 0; i < n * n; i++) {
+                std::snprintf(num, sizeof num, " %g", M[i]);
+                in += num;
+            }
+            for (size_t i = 0; i < n * n; i++) {
+                std::snprintf(num, sizeof num, " %g", W[i]);
+                in += num;
+            }
+            for (const auto &mt : matches) {
+                int l = mt.winner == mt.a ? mt.b : mt.a;
+                std::snprintf(num, sizeof num, " %d %d %.6f", mt.winner, l,
+                              weight_of(mt));
+                in += num;
+            }
+            in += "\n";
+            char darg[16];
+            std::snprintf(darg, sizeof darg, "%.4f", damping);
+            std::string out, err;
+            if (!run_script(script, darg, in, out, err, 60000)) {
+                std::string j = "{\"ok\":false,\"error\":\"";
+                json_escape(j, err);
+                return j + "\"}";
+            }
+            std::string j = "{\"ok\":true,\"impacts\":[";
+            const char *p = out.c_str();
+            char *end;
+            char buf[224];
+            for (size_t k = 0; k < S; k++) {
+                double v[6]; // bias, classic, weighted-bias dw/dl pairs
+                for (int i = 0; i < 6; i++) {
+                    v[i] = strtod(p, &end);
+                    if (end == p)
+                        return "{\"ok\":false,\"error\":\"unexpected impact output\"}";
+                    p = end;
+                }
+                const Match &mt = matches[k];
+                int l = mt.winner == mt.a ? mt.b : mt.a;
+                std::snprintf(buf, sizeof buf,
+                              "%s{\"w\":%d,\"l\":%d,\"dw\":%.6f,\"dl\":%.6f,"
+                              "\"pw\":%.6f,\"pl\":%.6f,\"ww\":%.6f,\"wl\":%.6f}",
+                              k ? "," : "", mt.winner, l, v[0], v[1], v[2],
+                              v[3], v[4], v[5]);
+                j += buf;
+            }
+            impact_cache = j + "]}";
+            impact_stamp = mutations;
+        }
+        return impact_cache;
     }
 
     bool add_team(const std::string &raw, const std::string &p1,
@@ -2050,6 +2282,167 @@ struct ScoreBoard {
 
 // ------------------------------------------------------------ virtual bets
 // Pure-virtual betting for spectators (and brave players): anyone opens
+// --------------------------------------------------------------- knockout
+// The top-8 knockout stage. Results are entered manually with the same
+// best-of-three game-score syntax as group matches and persist to
+// <out-dir>/knockout.tsv (atomic tmp+rename). Seeding is the LIVE top 8
+// of the bias ranking until the first result is entered — that freezes
+// the seeds into the file, so later group-stage edits can never reshuffle
+// a bracket that is already being played. Stages: qf1..qf4, sf1, sf2, f.
+struct KnockoutBoard {
+    struct Entry {
+        std::string stage, a, b, w, games;
+    };
+    std::mutex m;
+    std::string file;
+    std::vector<std::string> seeds; // frozen top 8; empty = still live
+    std::vector<Entry> entries;
+
+    static bool stage_ok(const std::string &s) {
+        static const char *k[] = {"qf1", "qf2", "qf3", "qf4", "sf1", "sf2",
+                                  "f",   // and the losers' bracket:
+                                  "lr1", "lr2",   // QF losers pair up
+                                  "lq1", "lq2",   // winners vs SF losers
+                                  "p3",           // losers semi-final
+                                  "lf",           // losers final: vs the WF loser
+                                  "gf"};          // grand final
+        for (const char *x : k)
+            if (s == x) return true;
+        return false;
+    }
+
+    void load() {
+        std::lock_guard<std::mutex> lk(m);
+        FILE *fh = std::fopen(file.c_str(), "r");
+        if (!fh) return;
+        char line[512];
+        while (std::fgets(line, sizeof line, fh)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+                s.pop_back();
+            std::vector<std::string> f;
+            size_t pos = 0;
+            while (pos <= s.size()) {
+                size_t tab = s.find('\t', pos);
+                f.push_back(s.substr(pos, tab == std::string::npos
+                                              ? tab : tab - pos));
+                if (tab == std::string::npos) break;
+                pos = tab + 1;
+            }
+            if (f.size() == 9 && f[0] == "seeds") {
+                seeds.assign(f.begin() + 1, f.end());
+            } else if (f.size() == 6 && f[0] == "ko" && stage_ok(f[1])) {
+                entries.push_back({f[1], f[2], f[3], f[5], f[4]});
+            }
+        }
+        std::fclose(fh);
+    }
+
+    bool save_locked(std::string &err) {
+        std::string tmp = file + ".tmp";
+        FILE *fh = std::fopen(tmp.c_str(), "w");
+        if (!fh) { err = errno_str("open " + tmp); return false; }
+        bool ok = true;
+        if (seeds.size() == 8) {
+            ok = std::fprintf(fh, "seeds") > 0;
+            for (const auto &s : seeds)
+                ok = ok && std::fprintf(fh, "\t%s", s.c_str()) > 0;
+            ok = ok && std::fprintf(fh, "\n") > 0;
+        }
+        for (const auto &e : entries)
+            ok = ok && std::fprintf(fh, "ko\t%s\t%s\t%s\t%s\t%s\n",
+                                    e.stage.c_str(), e.a.c_str(), e.b.c_str(),
+                                    e.games.c_str(), e.w.c_str()) > 0;
+        ok = std::fflush(fh) == 0 && ok && !ferror(fh);
+        std::fclose(fh);
+        if (!ok || rename(tmp.c_str(), file.c_str()) != 0) {
+            err = errno_str("write " + file);
+            unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // live_top8: the current bias ranking (used until seeds freeze)
+    std::string json(const std::vector<std::string> &live_top8) {
+        std::lock_guard<std::mutex> lk(m);
+        const bool frozen = seeds.size() == 8;
+        const auto &sd = frozen ? seeds : live_top8;
+        std::string j = std::string("{\"ok\":true,\"frozen\":") +
+                        (frozen ? "true" : "false") + ",\"seeds\":[";
+        for (size_t i = 0; i < sd.size(); i++) {
+            if (i) j += ',';
+            j += '"';
+            json_escape(j, sd[i]);
+            j += '"';
+        }
+        j += "],\"matches\":{";
+        for (size_t i = 0; i < entries.size(); i++) {
+            const Entry &e = entries[i];
+            if (i) j += ',';
+            j += '"' + e.stage + "\":{\"a\":\"";
+            json_escape(j, e.a);
+            j += "\",\"b\":\"";
+            json_escape(j, e.b);
+            j += "\",\"games\":\"";
+            json_escape(j, e.games);
+            j += "\",\"w\":\"";
+            json_escape(j, e.w);
+            j += "\"}";
+        }
+        return j + "}}";
+    }
+
+    bool add(const std::string &stage, const std::string &a_raw,
+             const std::string &b_raw, const std::string &games_raw,
+             const std::vector<std::string> &live_top8, std::string &err) {
+        if (!stage_ok(stage)) { err = "unknown knockout stage"; return false; }
+        std::string an = ScoreBoard::sanitize_name(a_raw);
+        std::string bn = ScoreBoard::sanitize_name(b_raw);
+        if (an.empty() || bn.empty() || an == bn) {
+            err = "two distinct team names are required";
+            return false;
+        }
+        std::vector<ScoreBoard::Game> gs;
+        if (!ScoreBoard::parse_games(games_raw, gs, err)) return false;
+        int wa, wb;
+        if (!ScoreBoard::bo3_ok(gs, wa, wb, err)) return false;
+        std::string g;
+        char buf[16];
+        for (const auto &gm : gs) {
+            std::snprintf(buf, sizeof buf, "%s%d-%d", g.empty() ? "" : ",",
+                          gm.a, gm.b);
+            g += buf;
+        }
+        std::lock_guard<std::mutex> lk(m);
+        if (seeds.size() != 8) {
+            if (live_top8.size() != 8) {
+                err = "need at least 8 ranked teams to start the knockout";
+                return false;
+            }
+            seeds = live_top8; // the first result freezes the seeding
+        }
+        Entry e{stage, an, bn, wa > wb ? an : bn, g};
+        bool replaced = false;
+        for (auto &x : entries)
+            if (x.stage == stage) { x = e; replaced = true; }
+        if (!replaced) entries.push_back(e);
+        return save_locked(err);
+    }
+
+    bool del(const std::string &stage, std::string &err) {
+        std::lock_guard<std::mutex> lk(m);
+        for (size_t i = 0; i < entries.size(); i++)
+            if (entries[i].stage == stage) {
+                entries.erase(entries.begin() + i);
+                if (entries.empty()) seeds.clear(); // bracket reset: go live
+                return save_locked(err);
+            }
+        err = "no result stored for that stage";
+        return false;
+    }
+};
+
 // betting on the match about to be played, picks a team at odds derived
 // from the bias PageRank standings (locked at bet time), and the bet
 // settles automatically when the result is entered on the scoreboard.
@@ -2309,6 +2702,10 @@ main{flex:1;display:flex;align-items:center;justify-content:center;padding:0 10p
 #privacy{position:absolute;inset:0;background:#0b0e12;border-radius:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;font-size:26px;font-weight:700;color:#8b96a5}
 #privacy[hidden]{display:none}
 #livematch{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;background:rgba(11,14,18,.82);border:1px solid #1c2530;border-radius:10px;padding:8px 18px;font-size:16px;font-weight:700;color:#fff;white-space:nowrap}
+#goalspeed{position:absolute;left:50%;transform:translateX(-50%);top:12px;background:rgba(11,14,18,.85);border:1px solid #22c55e;border-radius:10px;padding:8px 20px;font-size:22px;font-weight:700;color:#22c55e;white-space:nowrap;animation:p 1s 3}
+#goalspeed[hidden]{display:none}
+.rspeed{color:#22c55e;font-weight:700}
+.rit .nm .rspeed{flex:0 0 auto;font-size:12px;white-space:nowrap}
 #livematch small{font-weight:400;color:#8b96a5;margin-left:10px}
 #livematch[hidden]{display:none}
 #privacy span{font-size:14px;font-weight:400;color:#5c6672}
@@ -2343,13 +2740,61 @@ button:disabled{opacity:.4;cursor:default}
 #board th,#scorepane th{color:#5c6672;font-size:12px}
 #board td:first-child,#board th:first-child,#scorepane td:first-child,#scorepane th:first-child{width:2em;color:#5c6672}
 #board td:nth-child(n+3),#board th:nth-child(n+3),#scorepane td:nth-child(n+3),#scorepane th:nth-child(n+3){text-align:right}
+#tb tr.qual{background:rgba(34,197,94,.07)}
+#tb tr.qual td:first-child{border-left:3px solid #22c55e;color:#22c55e;font-weight:700}
+#tb tr.cutline td{border-bottom:2px dashed #e5c07b}
+#konote{font-size:12px;color:#8b96a5;margin-top:8px;line-height:1.5}
+#kosec{width:calc(100vw - 28px);max-width:1500px;position:relative;left:50%;transform:translateX(-50%);margin:20px 0 4px;padding:0 8px;box-sizing:border-box}
+#kosec h2{font-size:13px;color:#8b96a5;font-weight:600;letter-spacing:.6px;text-transform:uppercase;margin:2px 0 4px}
+#kohint{color:#5c6672;font-size:12px;margin-bottom:10px}
+#kotree,#kotree2{display:flex;gap:30px;align-items:stretch}
+#kotree2{margin-top:22px;padding-top:16px;border-top:1px solid #1c2530}
+#koedit{position:fixed;inset:0;background:rgba(5,7,10,.72);display:flex;align-items:center;justify-content:center;z-index:20}
+#koedit[hidden]{display:none}
+.kebox{background:#141a21;border:1px solid #2a3644;border-radius:12px;padding:18px 20px;min-width:min(420px,92vw);box-shadow:0 8px 40px rgba(0,0,0,.5)}
+#ketitle{font-weight:700;margin-bottom:10px}
+#ketitle small{display:block;color:#8b96a5;font-weight:400;margin-top:3px}
+#kegames{width:100%;box-sizing:border-box;font:inherit;background:#0b0e12;border:1px solid #1c2530;color:#dfe6ee;border-radius:8px;padding:9px 12px}
+.kerow{display:flex;gap:8px;margin-top:12px}
+.kerow button{padding:8px 14px}
+#keok{background:#1d4ed8}
+#kedel{background:#7f1d1d}
+#keerr{color:#e57373;font-size:13px;min-height:1.2em;margin-top:8px}
+#kotree2 .kchamp .nm{color:#c98d5a}
+.kchamp .nm2{font-size:12px;color:#8b96a5;text-align:center}
+.kocol{display:flex;flex-direction:column;justify-content:space-around;gap:10px;flex:1;min-width:0}
+.kocol h3{font-size:11px;color:#5c6672;text-transform:uppercase;letter-spacing:.5px;margin:0;text-align:center}
+.kmatch{background:#141a21;border:1px solid #1c2530;border-radius:10px;padding:6px 10px;position:relative;cursor:pointer}
+.kmatch:hover{border-color:#3b82f6}
+.kmatch.pending{border-style:dashed;background:#10151b}
+.krow{display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:14px;min-width:0}
+.krow .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dfe6ee}
+.krow .nm.tbd{color:#5c6672;font-style:italic}
+.krow.win .nm{color:#22c55e;font-weight:700}
+.krow .sc{color:#8b96a5;font-variant-numeric:tabular-nums;white-space:nowrap}
+.krow.win .sc{color:#22c55e;font-weight:700}
+.kseed{display:inline-block;min-width:16px;text-align:center;background:#1c2530;border-radius:5px;font-size:11px;color:#8b96a5;margin-right:7px;padding:0 3px}
+.kdel{position:absolute;top:3px;right:5px;opacity:.35;background:none;padding:0 3px;font-size:11px}
+.kdel:hover{opacity:1}
+.kchamp{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:6px;flex:.7}
+.kchamp .cup{font-size:36px}
+.kchamp .nm{font-weight:700;font-size:16px;color:#e5c07b;text-align:center;overflow-wrap:anywhere}
+@media (max-width:900px){#kotree{flex-direction:column}.kchamp{flex:none}}
+#konote b{color:#22c55e}
+#konote .days{color:#e5c07b;font-weight:700}
 #af{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
 #af input{font:inherit;background:#141a21;border:1px solid #1c2530;color:#dfe6ee;border-radius:8px;padding:9px 12px;min-width:8em;flex:1}
 #af button{padding:9px 14px}
 #serr{color:#e57373;font-size:13px;min-height:1.2em;margin-top:6px}
-#algsw{display:flex;gap:8px;margin-bottom:10px}
+#algsw{display:flex;gap:8px;margin-bottom:10px;align-items:center;flex-wrap:wrap}
+#algsw[hidden]{display:none}
 #algsw button{flex:1;padding:7px 8px;font-size:13px;background:#0b0e12;border:1px solid #1c2530}
 #algsw button.on{background:#1c2530;border-color:#3b82f6;color:#fff}
+#dwrap{display:flex;align-items:center;gap:5px;font-size:12px;color:#8b96a5;white-space:nowrap}
+#dwrap input[type=range]{width:52px;accent-color:#3b82f6}
+#dwrap input[type=number]{width:46px;background:#141a21;border:1px solid #1c2530;color:#e6e9ee;border-radius:6px;padding:3px 4px;font:inherit;font-size:12px}
+#xwrap{display:flex;align-items:center;gap:5px;font-size:12px;color:#8b96a5;white-space:nowrap}
+#xwrap input{width:46px;background:#141a21;border:1px solid #1c2530;color:#e6e9ee;border-radius:6px;padding:3px 4px;font:inherit;font-size:12px}
 #scorepane tbody tr{cursor:pointer}
 #scorepane tbody tr:hover td,#scorepane tr.sel td{background:#141a21}
 #detail{background:#141a21;border:1px solid #1c2530;border-radius:10px;padding:12px;margin-top:10px;font-size:14px}
@@ -2371,7 +2816,7 @@ button:disabled{opacity:.4;cursor:default}
 #h2hwide{width:calc(100vw - 28px);max-width:1600px;position:relative;left:50%;transform:translateX(-50%)}
 #h2h{display:flex;gap:24px;align-items:center;justify-content:center;flex-wrap:wrap}
 #vswrap{overflow-x:auto;flex:0 1 auto;min-width:0}
-#gwrap{flex:0 1 520px;min-width:320px;max-width:560px}
+#gwrap{flex:1 1 640px;min-width:360px;max-width:920px}
 #gwrap svg{width:100%;height:auto;display:block;overflow:visible}
 #gcap{color:#5c6672;font-size:12px;margin-top:4px}
 #rhblock{margin-top:20px}
@@ -2379,6 +2824,14 @@ button:disabled{opacity:.4;cursor:default}
 #rhwrap{overflow-x:auto}
 #rhsvg{width:100%;height:auto;display:block}
 .rh-grid{stroke:#151c25;stroke-width:1}
+#impblock{max-width:780px;margin:18px auto 0}
+#impblock table{width:100%}
+#impblock td.ip{color:#22c55e;font-weight:600}
+#impblock td.in{color:#e57373;font-weight:600}
+#impblock td,#impblock th{white-space:nowrap}
+#impblock td:nth-child(2){white-space:normal}
+.rh-cut{stroke:#e5c07b;stroke-width:1.5;stroke-dasharray:7 5}
+.rh-cutlbl{fill:#e5c07b;font-size:10px;letter-spacing:.5px}
 .rh-rank,.rh-x{fill:#5c6672;font:11px system-ui,sans-serif}
 .rh-lbl{fill:#aeb9c7;font:11px system-ui,sans-serif}
 .rh-line{fill:none;stroke:#3b4652;stroke-width:2;stroke-linejoin:round}
@@ -2393,8 +2846,14 @@ button:disabled{opacity:.4;cursor:default}
 #gcap .sw:first-child{margin-left:0}
 .ge line{stroke:#5c6672;stroke-width:2}
 .ge polygon{fill:#5c6672}
-.ge.w line{stroke:#81c784}.ge.w polygon{fill:#81c784}
-.ge.l line{stroke:#e57373}.ge.l polygon{fill:#e57373}
+.ge text{fill:#79879a;font-size:9px;pointer-events:none;paint-order:stroke;stroke:#0b0e12;stroke-width:3px}
+.ge text.gd{font-size:8px;fill:#5c6672}
+.ge text.gd.up{fill:#e5c07b}
+.ge.w line{stroke:#81c784}.ge.w polygon{fill:#81c784}.ge.w text{fill:#a5d6a7;font-size:11px;font-weight:700}
+.ge.l line{stroke:#e57373}.ge.l polygon{fill:#e57373}.ge.l text{fill:#ef9a9a;font-size:11px;font-weight:700}
+.ge.w text.gd,.ge.l text.gd{font-size:10px}
+.ge.w text.gd.up,.ge.l text.gd.up{fill:#e5c07b}
+.gn .gns{fill:#5c6672;font-size:9px;font-weight:400}
 .ge.dim{opacity:.12}
 .gn{cursor:pointer}
 .gn .dot{fill:#8b96a5}
@@ -2425,19 +2884,26 @@ kbd{background:#1c2530;border-radius:4px;padding:1px 5px;font-size:12px}
 <main>
 <aside id="scorepane">
 <h2>Tournament</h2>
-<div id="algsw">
-<button id="algb" class="on">Bias PageRank</button>
-<button id="algp">Classic PageRank</button>
+<div id="algsw" hidden>
+<button id="algb" class="on" title="bias PageRank (binary win matrix)">Bias</button>
+<button id="algw" title="bias PageRank on the goal-difference-weighted matrix: 1 + x*|totals A - totals B|/(games*10)">Weighted</button>
+<button id="algp" title="classic PageRank (binary win matrix)">Classic</button>
+<label id="dwrap" title="PageRank damping factor d (admin only, not persisted)">d
+<input id="dsl" type="range" min="0" max="0.99" step="0.01" value="0.85">
+<input id="dnum" type="number" min="0" max="0.99" step="0.01" value="0.85"></label>
+<label id="xwrap" title="weighted-bias hyperparameter x in [0, 10): extra credit for goal difference, 0 = plain binary (admin only, not persisted)">x
+<input id="xnum" type="number" min="0" max="9.99" step="0.5" value="1"></label>
 </div>
 <table><thead><tr><th>#</th><th>team</th><th>score</th><th>W</th><th>L</th></tr></thead><tbody id="tb"></tbody></table>
+<div id="konote"></div>
 </aside>
-<div id="wrap"><img id="cam" src="/stream" alt="live"><video id="vid" controls playsinline hidden></video><div id="privacy" hidden>&#128247; Camera is OFF<span>nothing is being captured or stored</span></div><div id="livematch" hidden></div><div id="badge" hidden>REPLAY</div><button id="fs" title="fullscreen (f)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 1H1v4M9 1h4v4M5 13H1V9M9 13h4V9"/></svg></button></div>
+<div id="wrap"><img id="cam" src="/stream" alt="live"><video id="vid" controls playsinline hidden></video><div id="privacy" hidden>&#128247; Camera is OFF<span>nothing is being captured or stored</span></div><div id="livematch" hidden></div><div id="goalspeed" hidden></div><div id="badge" hidden>REPLAY</div><button id="fs" title="fullscreen (f)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 1H1v4M9 1h4v4M5 13H1V9M9 13h4V9"/></svg></button></div>
 </main>
 <footer>
 <button id="save">&#128308; Save + replay</button>
 <button id="again" disabled>&#8635; Replay last</button>
 <button id="live">&#9679; Live</button>
-<button id="camtoggle" title="privacy switch: OFF stops capturing and clears the buffer">&#128247; &hellip;</button>
+<button id="camtoggle" hidden title="privacy switch (admin only): OFF discards all frames and clears the buffer">&#128247; &hellip;</button>
 <select id="rate" title="live-stream rate — pick a lower one on slow connections (VPN, weak WiFi) for a smooth picture">
 <option value="">30 fps</option>
 <option value="15">15 fps</option>
@@ -2445,6 +2911,24 @@ kbd{background:#1c2530;border-radius:4px;padding:1px 5px;font-size:12px}
 <option value="5">5 fps</option>
 </select>
 </footer>
+<section id="kosec">
+<h2>&#9876;&#65039; Knockout &mdash; top 8</h2>
+<div id="kohint"></div>
+<div id="kotree"></div>
+<div id="kotree2"></div>
+<div id="koedit" hidden>
+<div class="kebox">
+<div id="ketitle"></div>
+<input id="kegames" placeholder="10-7, 10-3" autocomplete="off">
+<div class="kerow">
+<button id="keok">Save result</button>
+<button id="kedel" hidden>&#128465; Delete</button>
+<button id="kecancel">Cancel</button>
+</div>
+<div id="keerr"></div>
+</div>
+</div>
+</section>
 <section id="board">
 <h2>Manage tournament</h2>
 <div id="detail" hidden></div>
@@ -2474,6 +2958,13 @@ kbd{background:#1c2530;border-radius:4px;padding:1px 5px;font-size:12px}
 <div id="gcap"><span class="sw" style="background:#81c784"></span>wins <span class="sw" style="background:#e57373"></span>losses of the hovered team · arrow points at the loser · click selects</div>
 </div>
 </div>
+<div id="impblock" hidden>
+<h3>Biggest wins &mdash; ranking points per match</h3>
+<table><thead><tr><th>#</th><th>match</th><th>games</th>
+<th title="leave-one-out: the winner's score with this match minus without it">winner gained</th>
+<th title="leave-one-out: the loser's score with this match minus without it — often positive thanks to the participation baseline">loser gained</th>
+</tr></thead><tbody id="imptb"></tbody></table>
+</div>
 <div id="rhblock" hidden>
 <h3>Rank history</h3>
 <div id="rhwrap"><svg id="rhsvg" role="img" aria-label="rank of each team after every entered match"></svg></div>
@@ -2488,7 +2979,7 @@ kbd{background:#1c2530;border-radius:4px;padding:1px 5px;font-size:12px}
 <li>First, we play a round-robin tournament, followed by a knockout bracket of the 8 best teams. If there are more than 14 teams, we'll switch to group-based round-robins.</li>
 <li>The scores are based on a PageRank algorithm (<a href="https://onebox.huawei.com/p/a10f2a69c808860e21e3f74fd8537490" target="_blank" rel="noopener">see the code here</a>).</li>
 <li>Each match is played as a best-of-three (first team to win 2 games).</li>
-<li>A game is made up of rounds and is won by the first team to score 10 goals/points. There will be no deuce &mdash; no need to win by two; first to 10 takes the game.</li>
+<li>A game is made up of rounds and is won by whichever team scores more goals/points &mdash; agree the target before you start: straight to 10, deuce (win by two), or a short game to 7 all count. The match goes to the team with more games won.</li>
 <li>A round is won when a goal is scored.</li>
 <li>There will be prizes for the top 3 teams.</li>
 <li>The default playtime is during lunch, 12:00&ndash;13:00 (but we expect you to arrange your own playtimes, since not everyone can play at lunch).</li>
@@ -2496,7 +2987,7 @@ kbd{background:#1c2530;border-radius:4px;padding:1px 5px;font-size:12px}
 </ul></aside>
 <aside id="rules"><h2>Rules</h2><ul>
 <li>Scoring with the middle row (the 5-bar) is allowed, but not on the first touch of the round: the ball must first bounce off another player or a wall.</li>
-<li>A rod/figure may not rotate more than 360&deg; before hitting the ball, nor more than 360&deg; after hitting it. The "before" and "after" rotations are judged separately and are not added together.</li>
+<li>A rod/figure may not rotate more than 360&deg; before hitting the ball, nor more than 360&deg; after hitting it. The "before" and "after" rotations are judged separately and are not added together. <b>Spinning penalty:</b> a team caught spinning hands the opponents a penalty right away; from that team&rsquo;s 3rd spin in the match onwards, every spin (the 3rd included) gives the opponents a point directly.</li>
 <li>Jarring is NOT allowed.</li>
 <li>Dribbling and passing between your own players in any direction is allowed.</li>
 <li>If the ball enters the goal but pops back out, it still counts as a goal. If it's unclear whether it went in, the round is restarted.</li>
@@ -2520,6 +3011,7 @@ const $=id=>document.getElementById(id),cam=$('cam'),badge=$('badge'),st=$('st')
 let timer=0,replayFrames=0,playFps=30,slow=4,recs=[],playingRec=null;
 function live(){clearTimeout(timer);badge.hidden=true;playingRec=null;renderRecs();
   const v=$('vid');if(!v.hidden){v.pause();v.removeAttribute('src');v.load();v.hidden=true;}
+  $('goalspeed').hidden=true;v.ontimeupdate=null;
   cam.hidden=false;
   const r=localStorage.getItem('streamfps')||'';
   cam.src='/stream?'+(r?'fps='+r+'&':'')+'t='+Date.now();}
@@ -2527,8 +3019,15 @@ function replay(sec){clearTimeout(timer);badge.textContent='REPLAY '+slow+'× SL
   cam.src='/replay?t='+Date.now();if(sec>0)timer=setTimeout(live,sec*1000+400);}
 function replayRec(name,sec){clearTimeout(timer);playingRec=name;renderRecs();
   badge.textContent='REPLAY '+name.replace(/\.(avi|mp4)$/,'');badge.hidden=false;
+  const gs=$('goalspeed');gs.hidden=true;
   if(name.endsWith('.mp4')){ // native player: pause/scrub, exits via Live
    cam.hidden=true;const v=$('vid');v.hidden=false;
+   const f=recs.find(r=>r.name===name);
+   if(f&&f.speed&&f.speed.goal){ // reveal the shot speed at the goal moment
+    gs.textContent='⚽ '+f.speed.speed_kmh+' km/h  ('+f.speed.speed_ms+' m/s)';
+    const at=Math.max(0,(f.speed.goal_frame||0)/playFps-0.2);
+    v.ontimeupdate=()=>{gs.hidden=v.currentTime<at;};
+   }else v.ontimeupdate=null;
    v.src='/recordings/file?file='+encodeURIComponent(name);v.play();return;}
   cam.src='/replay?file='+encodeURIComponent(name)+'&t='+Date.now();
   if(sec>0)timer=setTimeout(live,sec*1000+400);}
@@ -2559,6 +3058,8 @@ cam.onerror=()=>setTimeout(()=>{if(badge.hidden)live();},1500);
   replayFrames=s.replay_frames;playFps=s.playback_fps;slow=Math.round(s.capture_fps/s.playback_fps);
   updAgain();
   camOn=s.cam_on!==false;
+  if(isAdmin!==(s.admin===true)){isAdmin=s.admin===true;
+   $('algsw').hidden=!isAdmin;$('camtoggle').hidden=!isAdmin;renderRecs();}
   $('camtoggle').textContent=camOn?'📷 Camera ON':'📷 Camera OFF';
   $('camtoggle').className=camOn?'':'off';
   $('privacy').hidden=camOn||!badge.hidden;
@@ -2576,6 +3077,9 @@ function renderRecs(){const rl=$('rlist');rl.innerHTML='';
    k.title='renamed — never auto-pruned';nm.appendChild(k);}
   const s=document.createElement('span');s.textContent=f.name.replace(/\.(avi|mp4)$/,'');
   nm.appendChild(s);
+  if(f.speed&&f.speed.goal){const sp=document.createElement('span');
+   sp.className='rspeed';sp.textContent='⚽ '+f.speed.speed_kmh+' km/h';
+   sp.title='shot speed (auto-measured from the replay)';nm.appendChild(sp);}
   const rb=document.createElement('button');rb.textContent='✎';rb.className='mbtn';
   rb.title='rename (renamed clips are kept forever)';
   rb.onclick=async ev=>{ev.stopPropagation();
@@ -2608,7 +3112,7 @@ function renderRecs(){const rl=$('rlist');rl.innerHTML='';
 async function recsPoll(){try{const r=await(await fetch('/recordings')).json();
  if(r.ok){recs=r.files;renderRecs();updAgain();}}catch(e){}}
 recsPoll();setInterval(recsPoll,15000);
-let S=null,alg='bias',selTeam=-1,gHl=null,gHlOff=null,camOn=true;
+let S=null,alg='bias',selTeam=-1,gHl=null,gHlOff=null,camOn=true,isAdmin=false;
 const enc=encodeURIComponent;
 async function post(u){try{const r=await(await fetch(u,{method:'POST'})).json();
  if(!r.ok){$('serr').textContent=r.error;return false;}
@@ -2653,9 +3157,16 @@ function renderDetail(){const d=$('detail');
  ms.forEach(m=>{const isA=m.a===selTeam,opp=S.teams[isA?m.b:m.a].name,won=m.winner===selTeam;
   const row=document.createElement('div');row.className='mrow '+(won?'w':'l');
   const txt=document.createElement('span');
+  const lsr=m.winner===m.a?m.b:m.a;
+  const im=IMP&&IMP[m.winner+'-'+lsr];
+  const my=im?impWL(im)[won?0:1]*100:null;
   txt.textContent='vs '+opp+': '
    +(m.games.length?fmtGames(m,isA):'(no game scores)')
-   +' → '+(won?'won':'lost');
+   +' → '+(won?'won':'lost')
+   +(my!==null?' · '+(my>=0?'+':'−')+Math.abs(my).toFixed(2)
+     +' '+ALGN[alg]+' pts':'');
+  if(my!==null)txt.title='leave-one-out: your '+ALGN[alg]+' score with this '
+   +'match minus without it';
   row.appendChild(txt);
   const eb=document.createElement('button');eb.textContent='✎';eb.className='mbtn';
   eb.title='edit game scores';
@@ -2711,7 +3222,16 @@ function renderVs(idx){const wrap=$('vswrap');wrap.innerHTML='';
 function renderGraph(idx){const NS='http://www.w3.org/2000/svg',svg=$('gsvg');
  svg.textContent='';
  if(!S||!idx.length)return;
- const n=idx.length,cx=280,cy=200,R=n>1?128:0,NR=5;
+ // size the drawing to its panel, capped at the matrix table's height so
+ // the two stay level; the ring radius uses everything that's left after
+ // the outward node labels (wide east/west, shallow north/south)
+ const wpx=$('gwrap').clientWidth||560,
+       mh=$('vswrap').offsetHeight,hpx=mh>300?mh:460;
+ svg.style.height=hpx+'px';
+ const VW=Math.max(560,Math.round(wpx)),VH=Math.max(380,Math.round(VW*hpx/wpx));
+ svg.setAttribute('viewBox','0 0 '+VW+' '+VH);
+ const n=idx.length,cx=VW/2,cy=VH/2,
+       R=n>1?Math.max(120,Math.min(VW/2-165,VH/2-28)):0,NR=6;
  const pos={};
  idx.forEach((ti,k)=>{const a=-Math.PI/2+2*Math.PI*k/n;
   pos[ti]=[cx+R*Math.cos(a),cy+R*Math.sin(a),a];});
@@ -2728,9 +3248,36 @@ function renderGraph(idx){const NS='http://www.w3.org/2000/svg',svg=$('gsvg');
   g.appendChild(el('line',{x1:x1,y1:y1,x2:bx+ux,y2:by+uy}));
   g.appendChild(el('polygon',{points:tx+','+ty+' '+(bx-uy*3.5)+','+(by+ux*3.5)
    +' '+(bx+uy*3.5)+','+(by-ux*3.5)}));
+  if(m.games.length){ // game scores along the edge, winner's view
+   const fr=0.42,mx=x1+(bx-x1)*fr-uy*7,my=y1+(by-y1)*fr+ux*7;
+   let ang=Math.atan2(dy,dx)*180/Math.PI;
+   if(ang>90||ang<-90)ang+=180; // never upside-down
+   const lb=el('text',{x:mx,y:my,'text-anchor':'middle',
+    transform:'rotate('+ang.toFixed(1)+' '+mx+' '+my+')'});
+   lb.textContent=m.games.map(gm=>w===m.a?gm[0]+'-'+gm[1]:gm[1]+'-'+gm[0]).join('  ');
+   g.appendChild(lb);
+   // second line: the match's leave-one-out impact on the BIAS scores
+   // (what the win is worth to the winner / the loss to the loser vs a
+   // tournament without this match). Until it arrives: the current
+   // standings gap. Gold = the lower-ranked team won (upset).
+   const dd=(S.teams[w][alg]-S.teams[l][alg])*100;
+   const im=IMP&&IMP[w+'-'+l];
+   const [iw,il]=im?impWL(im):[0,0]; // follow the alg toggle
+   const fs=v=>(v>=0?'+':'−')+Math.abs(v*100).toFixed(2);
+   const mx2=x1+(bx-x1)*fr-uy*17,my2=y1+(by-y1)*fr+ux*17;
+   const gd=el('text',{x:mx2,y:my2,'text-anchor':'middle',
+    'class':'gd'+(dd<0?' up':''),
+    transform:'rotate('+ang.toFixed(1)+' '+mx2+' '+my2+')'});
+   gd.textContent=im?fs(iw)+' ⁄ '+fs(il)
+    :'Δ'+(dd>=0?'+':'')+dd.toFixed(1);
+   g.appendChild(gd);}
   const t=document.createElementNS(NS,'title');
+  const tim=IMP&&IMP[w+'-'+l];
+  const [tw,tl]=tim?impWL(tim):[0,0];
   t.textContent=S.teams[w].name+' beat '+S.teams[l].name
-   +(m.games.length?' ('+fmtGames(m,w===m.a)+')':'');
+   +(m.games.length?' ('+fmtGames(m,w===m.a)+')':'')
+   +(tim?' — worth '+(tw*100).toFixed(2)+' '+ALGN[alg]+' points to the winner, '
+     +(tl*100).toFixed(2)+' to the loser (vs never playing it)':'');
   g.appendChild(t);svg.appendChild(g);edges.push(g);});
  const nodes={};
  idx.forEach(ti=>{const p=pos[ti],full=S.teams[ti].name;
@@ -2741,7 +3288,11 @@ function renderGraph(idx){const NS='http://www.w3.org/2000/svg',svg=$('gsvg');
         lx=cx+(R+13)*c,ly=cy+(R+13)*s;
   const txt=el('text',{x:lx,y:ly+(s>.5?9:s<-.5?-4:3),
    'text-anchor':c>.25?'start':c<-.25?'end':'middle'});
-  txt.textContent=full;
+  txt.textContent=full+' ';
+  const sc=document.createElementNS(NS,'tspan');
+  sc.setAttribute('class','gns');
+  sc.textContent=(S.teams[ti][alg]*100).toFixed(2);
+  txt.appendChild(sc);
   const t=document.createElementNS(NS,'title');t.textContent=full;
   g.appendChild(t);g.appendChild(txt);
   g.onmouseenter=()=>gHl(ti);
@@ -2765,11 +3316,43 @@ function renderTable(){if(!S)return;
   tr.onclick=()=>{selTeam=ti;renderDetail();renderTable();};
   const tpl=(t.players||[]).filter(Boolean);
   if(tpl.length)tr.title='Players: '+tpl.join(', ');
-  if(ti===selTeam)tr.className='sel';
+  let cls=r<8?'qual':''; // green zone: these 8 reach the knockout stage
+  if(r===7)cls+=' cutline';
+  if(ti===selTeam)cls+=' sel';
+  tr.className=cls.trim();
   tb.appendChild(tr);
   const o=document.createElement('option');o.value=t.name;dl.appendChild(o);});
  $('algb').className=alg==='bias'?'on':'';$('algp').className=alg==='plain'?'on':'';
- renderVs(idx);renderGraph(idx);}
+ $('algw').className=alg==='wbias'?'on':'';
+ const koDays=Math.ceil((new Date('2026-08-19T23:59:59')-Date.now())/864e5);
+ $('konote').innerHTML='&#9876;&#65039; <b>Top 8 advance to the knockout stage</b> &middot; '
+  +(koDays>1?'group stage ends 19.08. &mdash; <span class="days">'+koDays+' days left</span>'
+   :koDays===1?'group stage ends <span class="days">TOMORROW</span>'
+   :koDays===0?'<span class="days">LAST DAY of the group stage!</span>'
+   :'group stage finished &mdash; bracket time');
+ renderVs(idx);renderGraph(idx);renderImpTable();}
+function renderImpTable(){const blk=$('impblock'),tb=$('imptb');
+ if(!S||!IMP||!S.matches.length){blk.hidden=true;return;}
+ const rows=[];
+ S.matches.forEach(m=>{const l=m.winner===m.a?m.b:m.a;
+  const im=IMP[m.winner+'-'+l];if(!im)return;
+  const [gw,gl]=impWL(im);
+  rows.push({w:S.teams[m.winner].name,l:S.teams[l].name,
+   g:m.games.length?fmtGames(m,m.winner===m.a):'—',gw:gw*100,gl:gl*100,
+   wi:m.winner,li:l});});
+ if(!rows.length){blk.hidden=true;return;}
+ rows.sort((a,b)=>b.gw-a.gw);
+ blk.hidden=false;tb.innerHTML='';
+ const f=v=>(v>=0?'+':'−')+Math.abs(v).toFixed(2);
+ rows.forEach((r,i)=>{const tr=document.createElement('tr');
+  [i+1,r.w+'  beat  '+r.l,r.g,f(r.gw),f(r.gl)].forEach((v,c)=>{
+   const td=document.createElement('td');td.textContent=v;
+   if(c>=3)td.className=(c===3?r.gw:r.gl)>=0?'ip':'in';
+   tr.appendChild(td);});
+  tr.onclick=()=>{selTeam=r.wi;renderDetail();renderTable();};
+  tr.style.cursor='pointer';
+  tr.title='click to select '+r.w+' — values follow the '+ALGN[alg]+' ranking';
+  tb.appendChild(tr);});}
 let HIST=null;
 async function rankhist(){try{const h=await(await fetch('/scores/history')).json();
  if(h.ok){HIST=h;drawRankHist();}}catch(e){}}
@@ -2793,6 +3376,11 @@ function drawRankHist(){const svg=$('rhsvg');if(!svg||!HIST)return;
   svg.appendChild(el('line',{x1:ML,y1:Y(r),x2:W-MR,y2:Y(r),'class':'rh-grid'}));
   const t=el('text',{x:ML-6,y:Y(r)+4,'text-anchor':'end','class':'rh-rank'});
   t.textContent=r;svg.appendChild(t);}
+ if(n>8){ // the knockout cut: stay above this line
+  const cy=(Y(8)+Y(9))/2;
+  svg.appendChild(el('line',{x1:ML,y1:cy,x2:W-MR,y2:cy,'class':'rh-cut'}));
+  const cl=el('text',{x:ML+4,y:cy-5,'class':'rh-cutlbl'});
+  cl.textContent='knockout cut';svg.appendChild(cl);}
  const stepEvery=Math.max(1,Math.ceil(S2/14));
  for(let k=0;k<S2;k+=stepEvery){
   const t=el('text',{x:X(k),y:H-8,'text-anchor':'middle','class':'rh-x'});
@@ -2812,12 +3400,150 @@ function drawRankHist(){const svg=$('rhsvg');if(!svg||!HIST)return;
   g.onmouseleave=()=>{svg.classList.remove('dimall');g.classList.remove('hl');};
   g.onclick=()=>{selTeam=ti;renderDetail();renderTable();};
   svg.appendChild(g);});}
+let IMP=null,impKey=''; // per-match impacts, fetched once per table change
+const ALGN={bias:'bias',plain:'classic',wbias:'weighted'};
+const impWL=im=>alg==='bias'?[im.dw,im.dl]:alg==='plain'?[im.pw,im.pl]:[im.ww,im.wl];
+async function impacts(){try{const j=await(await fetch('/scores/impact')).json();
+ if(!j.ok)return;IMP={};j.impacts.forEach(im=>IMP[im.w+'-'+im.l]=im);
+ renderTable();renderDetail();}catch(e){}}
 async function scores(){try{const s=await(await fetch('/scores')).json();
  if(!s.ok){$('serr').textContent=s.error;return;}
  $('serr').textContent='';S=s;if(selTeam>=S.teams.length)selTeam=-1;
- renderTable();renderDetail();rankhist();}catch(e){}}
-$('algb').onclick=()=>{alg='bias';renderTable();};
-$('algp').onclick=()=>{alg='plain';renderTable();};
+ const k=JSON.stringify([s.d,s.x,s.matches]); // results, d or x changed?
+ if(k!==impKey){impKey=k;impacts();}          // else: keep the stored impacts
+ if(S.d!==undefined&&document.activeElement!==$('dsl')&&document.activeElement!==$('dnum')){
+  $('dsl').value=S.d;$('dnum').value=(+S.d).toFixed(2);} // don't fight the editing hand
+ if(S.x!==undefined&&document.activeElement!==$('xnum'))$('xnum').value=S.x;
+ renderTable();renderDetail();rankhist();koFetch();}catch(e){}}
+let KO=null,keStage=null;
+async function koFetch(){try{const j=await(await fetch('/ko')).json();
+ if(j.ok){KO=j;renderKO();}}catch(e){}}
+const STAGEN={qf1:'Quarter-final 1',qf2:'Quarter-final 2',qf3:'Quarter-final 3',
+ qf4:'Quarter-final 4',sf1:'Semi-final 1',sf2:'Semi-final 2',f:'Winners final',
+ lr1:'Losers round 1',lr2:'Losers round 1',lq1:'Losers round 2',
+ lq2:'Losers round 2',p3:'Losers semi-final',
+ lf:'Losers final (loser is 3rd)',gf:'GRAND FINAL'};
+function koEdit(stage,ta,tb,games){ // in-page dialog: prompt() is blocked
+ keStage={stage,ta,tb,had:!!games};  // in webviews (VS Code Simple Browser)
+ $('ketitle').innerHTML='';
+ const b=document.createElement('b');b.textContent=STAGEN[stage]+': '+ta+' vs '+tb;
+ const s=document.createElement('small');
+ s.textContent="game scores from "+ta+"'s view — most game wins takes the match";
+ $('ketitle').appendChild(b);$('ketitle').appendChild(s);
+ $('kegames').value=games;$('keerr').textContent='';
+ $('kedel').hidden=!games;
+ $('koedit').hidden=false;$('kegames').focus();}
+function koClose(){$('koedit').hidden=true;keStage=null;}
+$('kecancel').onclick=koClose;
+$('koedit').onclick=ev=>{if(ev.target===$('koedit'))koClose();};
+$('keok').onclick=async()=>{if(!keStage)return;
+ const g=$('kegames').value.trim();
+ if(!g){$('keerr').textContent='enter the game scores, e.g. 10-7, 10-3';return;}
+ try{const r=await(await fetch('/ko/add?stage='+keStage.stage+'&a='+enc(keStage.ta)
+  +'&b='+enc(keStage.tb)+'&games='+enc(g),{method:'POST'})).json();
+  if(!r.ok){$('keerr').textContent=r.error;return;}
+  koClose();koFetch();}catch(e){$('keerr').textContent='connection lost';}};
+$('kedel').onclick=async()=>{if(!keStage)return;
+ try{const r=await(await fetch('/ko/del?stage='+keStage.stage,{method:'POST'})).json();
+  if(!r.ok){$('keerr').textContent=r.error;return;}
+  koClose();koFetch();}catch(e){$('keerr').textContent='connection lost';}};
+$('kegames').addEventListener('keydown',ev=>{
+ if(ev.key==='Enter')$('keok').click();
+ if(ev.key==='Escape')koClose();});
+function renderKO(){const t=$('kotree');if(!KO||!t)return;t.innerHTML='';
+ const seeds=KO.seeds||[],M=KO.matches||{};
+ $('kohint').textContent=KO.frozen
+  ?'seeding frozen since the first result · click a match to enter or edit its game scores'
+  :(seeds.length===8
+    ?'projected from the live bias ranking — teams can still move until the first result is entered, which freezes the seeding'
+    :'the bracket needs 8 ranked teams');
+ const seedNo={};seeds.forEach((n,i)=>seedNo[n]=i+1);
+ const qp=[[0,7],[3,4],[2,5],[1,6]]; // 1v8, 4v5, 3v6, 2v7
+ function card(stage,a,b,fa,fb){
+  const e=M[stage],ta=e?e.a:a,tb=e?e.b:b;
+  const div=document.createElement('div');
+  div.className='kmatch'+(e?'':' pending');
+  let wa='',wb='';
+  if(e&&e.games){const gs=e.games.split(',').map(x=>x.split('-').map(Number));
+   wa=gs.filter(g2=>g2[0]>g2[1]).length;wb=gs.length-wa;
+   div.title=ta+' vs '+tb+': '+e.games.replace(/,/g,', ');}
+  [[ta,fa,wa],[tb,fb,wb]].forEach(([nm,feeder,sc])=>{
+   const r=document.createElement('div');
+   r.className='krow'+(e&&e.w===nm?' win':'');
+   const ns=document.createElement('span');ns.className='nm'+(nm?'':' tbd');
+   if(nm&&seedNo[nm]){const sd=document.createElement('span');sd.className='kseed';
+    sd.textContent=seedNo[nm];ns.appendChild(sd);}
+   ns.appendChild(document.createTextNode(nm||feeder));
+   const scs=document.createElement('span');scs.className='sc';
+   scs.textContent=e?sc:'';
+   r.appendChild(ns);r.appendChild(scs);div.appendChild(r);});
+  if(ta&&tb)div.onclick=()=>koEdit(stage,ta,tb,e?e.games.replace(/,/g,', '):'');
+  else div.style.cursor='default';
+  return div;}
+ const wOf=st=>M[st]?M[st].w:null;
+ const lOf=st=>M[st]?(M[st].w===M[st].a?M[st].b:M[st].a):null;
+ const cQ=document.createElement('div');cQ.className='kocol';
+ cQ.innerHTML='<h3>Quarter-finals</h3>';
+ ['qf1','qf2','qf3','qf4'].forEach((st,i)=>{const p=qp[i];
+  cQ.appendChild(card(st,seeds[p[0]]||'',seeds[p[1]]||'',
+   'seed '+(p[0]+1),'seed '+(p[1]+1)));});
+ const cS=document.createElement('div');cS.className='kocol';
+ cS.innerHTML='<h3>Semi-finals</h3>';
+ cS.appendChild(card('sf1',wOf('qf1'),wOf('qf2'),'winner QF1','winner QF2'));
+ cS.appendChild(card('sf2',wOf('qf3'),wOf('qf4'),'winner QF3','winner QF4'));
+ const cF=document.createElement('div');cF.className='kocol';
+ cF.innerHTML='<h3>Winners final</h3>';
+ cF.appendChild(card('f',wOf('sf1'),wOf('sf2'),'winner SF1','winner SF2'));
+ const cG=document.createElement('div');cG.className='kocol';
+ cG.innerHTML='<h3>Grand final</h3>';
+ cG.appendChild(card('gf',wOf('f'),wOf('lf'),'winner WF','winner losers final'));
+ const cC=document.createElement('div');cC.className='kchamp';
+ const cup=document.createElement('div');cup.className='cup';cup.textContent='🏆';
+ const cn=document.createElement('div');cn.className='nm';
+ cn.textContent=wOf('gf')||'—';
+ const sn=document.createElement('div');sn.className='nm2';
+ sn.textContent=lOf('gf')?'🥈 '+lOf('gf'):'';
+ cC.appendChild(cup);cC.appendChild(cn);cC.appendChild(sn);
+ t.appendChild(cQ);t.appendChild(cS);t.appendChild(cF);t.appendChild(cG);t.appendChild(cC);
+ // ---- the losing tree (double elimination): QF losers pair up, winners
+ // meet the SF losers (crossed, so nobody rematches the team that just
+ // beat them), those winners play the losers semi, whose winner meets the
+ // winners-final loser in the losers final — the loser there is 3rd, the
+ // winner climbs back into the grand final
+ const t2=$('kotree2');t2.innerHTML='';
+ const cL1=document.createElement('div');cL1.className='kocol';
+ cL1.innerHTML='<h3>Losers round 1</h3>';
+ cL1.appendChild(card('lr1',lOf('qf1'),lOf('qf2'),'loser QF1','loser QF2'));
+ cL1.appendChild(card('lr2',lOf('qf3'),lOf('qf4'),'loser QF3','loser QF4'));
+ const cL2=document.createElement('div');cL2.className='kocol';
+ cL2.innerHTML='<h3>Losers round 2</h3>';
+ cL2.appendChild(card('lq1',wOf('lr1'),lOf('sf2'),'winner LR1','loser SF2'));
+ cL2.appendChild(card('lq2',wOf('lr2'),lOf('sf1'),'winner LR2','loser SF1'));
+ const cP=document.createElement('div');cP.className='kocol';
+ cP.innerHTML='<h3>Losers semi-final</h3>';
+ cP.appendChild(card('p3',wOf('lq1'),wOf('lq2'),'winner LQ1','winner LQ2'));
+ const cLF=document.createElement('div');cLF.className='kocol';
+ cLF.innerHTML='<h3>Losers final</h3>';
+ cLF.appendChild(card('lf',wOf('p3'),lOf('f'),'winner losers semi','loser winners final'));
+ const cM=document.createElement('div');cM.className='kchamp';
+ const med=document.createElement('div');med.className='cup';med.textContent='🥉';
+ const mn=document.createElement('div');mn.className='nm';
+ mn.textContent=lOf('lf')||'—';
+ const mh=document.createElement('div');mh.className='nm2';
+ mh.textContent=wOf('lf')?'winner → grand final':'loser of the losers final';
+ cM.appendChild(med);cM.appendChild(mn);cM.appendChild(mh);
+ t2.appendChild(cL1);t2.appendChild(cL2);t2.appendChild(cP);t2.appendChild(cLF);t2.appendChild(cM);}
+$('algb').onclick=()=>{alg='bias';renderTable();renderDetail();};
+$('algp').onclick=()=>{alg='plain';renderTable();renderDetail();};
+$('algw').onclick=()=>{alg='wbias';renderTable();renderDetail();};
+$('dsl').oninput=()=>{$('dnum').value=(+$('dsl').value).toFixed(2);};
+$('dsl').onchange=()=>post('/scores/d?value='+$('dsl').value);
+$('dnum').onchange=()=>{let v=parseFloat($('dnum').value);
+ if(isNaN(v))v=0.85;v=Math.max(0,Math.min(0.99,v));
+ $('dnum').value=v.toFixed(2);$('dsl').value=v;post('/scores/d?value='+v);};
+$('xnum').onchange=()=>{let v=parseFloat($('xnum').value);
+ if(isNaN(v))v=1;v=Math.max(0,Math.min(9.99,v));
+ $('xnum').value=v;post('/scores/x?value='+v);};
 $('af').addEventListener('submit',async e=>{e.preventDefault();
  try{const r=await(await fetch('/scores/add?a='+encodeURIComponent($('ta').value)
   +'&b='+encodeURIComponent($('tb2').value)
@@ -2971,7 +3697,8 @@ static void send_simple(int fd, Shared *sh, const char *status,
 // Read the request head; returns "METHOD /path" split. Body (none expected
 // beyond an empty POST) is ignored.
 static bool read_request(int fd, std::string &method, std::string &path,
-                         std::string *range = nullptr) {
+                         std::string *range = nullptr,
+                         std::string *user = nullptr) {
     char buf[4096];
     size_t used = 0;
     while (used < sizeof buf - 1) {
@@ -2985,16 +3712,19 @@ static bool read_request(int fd, std::string &method, std::string &path,
     if (std::sscanf(buf, "%7s %2047s", m, p) != 2) return false;
     method = m;
     path = p;
-    if (range) { // "Range: bytes=..." — the <video> player seeks with it
-        range->clear();
-        const char *h = strcasestr(buf, "\r\nRange:");
-        if (h) {
-            h += 8;
-            while (*h == ' ') h++;
-            const char *e = strstr(h, "\r\n");
-            if (e) range->assign(h, e - h);
-        }
-    }
+    auto header = [&](const char *name, std::string *out) {
+        out->clear();
+        const char *h = strcasestr(buf, name);
+        if (!h) return;
+        h += strlen(name);
+        while (*h == ' ') h++;
+        const char *e = strstr(h, "\r\n");
+        if (e) out->assign(h, e - h);
+    };
+    if (range) // "Range: bytes=..." — the <video> player seeks with it
+        header("\r\nRange:", range);
+    if (user)  // set by nginx to the authenticated basic-auth account
+        header("\r\nX-Remote-User:", user);
     return true;
 }
 
@@ -3082,6 +3812,22 @@ struct ViewerCount {
     ~ViewerCount() { sh->viewers--; }
 };
 
+// Detect a client that hung up while we had nothing to send (empty ring:
+// camera off or wedged). Without this, idle stream connections wait for a
+// first frame forever and the viewer counter only ever goes up.
+static bool client_gone(int fd) {
+    pollfd p{fd, POLLIN, 0};
+    if (poll(&p, 1, 0) <= 0) return false;
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (p.revents & POLLIN) {
+        char b[64];
+        ssize_t r = recv(fd, b, sizeof b, MSG_DONTWAIT);
+        if (r == 0) return true; // orderly close
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+    }
+    return false;
+}
+
 static void handle_stream(int fd, const Cfg &cfg, Shared *sh, int fps) {
     if (fps > cfg.capture_fps) fps = cfg.capture_fps;
     bound_stream_buffer(fd);
@@ -3097,7 +3843,11 @@ static void handle_stream(int fd, const Cfg &cfg, Shared *sh, int fps) {
             continue;
         }
         Frame f = sh->ring.latest();
-        if (!f) { next = t + 0.1; continue; }
+        if (!f) {
+            if (client_gone(fd)) return; // don't wait for frames forever
+            next = t + 0.1;
+            continue;
+        }
         INSTRUMENTATION_MARK_SET(g_tr_ch, g_tr.stream_send,
                                  (uint32_t)(f->size() >> 10));
         bool sent = send_part(fd, *f, sh);
@@ -3211,18 +3961,18 @@ static void handle_save(int fd, const Cfg &cfg, Shared *sh) {
     send_simple(fd, sh, "200 OK", "application/json", body);
 }
 
-static void handle_status(int fd, const Cfg &cfg, Shared *sh) {
+static void handle_status(int fd, const Cfg &cfg, Shared *sh, bool admin) {
     size_t fill = sh->ring.size() * 100 / cfg.max_frames();
     if (fill > 100) fill = 100;
     auto snap = sh->get_last_snap();
     char body[512];
     std::snprintf(body, sizeof body,
-                  "{\"camera\":%s,\"cam_on\":%s,\"viewers\":%d,\"fps\":%.1f,"
-                  "\"buffer_pct\":%zu,\"frames\":%zu,"
+                  "{\"admin\":%s,\"camera\":%s,\"cam_on\":%s,\"viewers\":%d,"
+                  "\"fps\":%.1f,\"buffer_pct\":%zu,\"frames\":%zu,"
                   "\"drops\":%llu,\"save_busy\":%s,\"last_clip\":\"%s\","
                   "\"replay_frames\":%zu,\"capture_fps\":%d,"
                   "\"playback_fps\":%d,\"buffer_seconds\":%.1f}",
-                  sh->cam_ok ? "true" : "false",
+                  admin ? "true" : "false", sh->cam_ok ? "true" : "false",
                   sh->cam_enabled ? "true" : "false", sh->viewers.load(),
                   sh->ring.measured_fps(), fill, sh->ring.size(),
                   (unsigned long long)sh->drops.load(),
@@ -3310,10 +4060,15 @@ static void handle_recordings(int fd, const Cfg &cfg, Shared *sh) {
         json_escape(j, c.name);
         std::snprintf(buf, sizeof buf,
                       "\",\"frames\":%u,\"fps\":%u,\"bytes\":%llu,"
-                      "\"mtime\":%lld,\"kept\":%s}",
+                      "\"mtime\":%lld,\"kept\":%s",
                       c.frames, c.fps, (unsigned long long)c.bytes,
                       (long long)c.mtime, c.kept ? "true" : "false");
         j += buf;
+        if (!c.speed.empty()) { // verbatim ball_speed.py sidecar
+            j += ",\"speed\":";
+            j += c.speed;
+        }
+        j += '}';
     }
     send_simple(fd, sh, "200 OK", "application/json", j + "]}");
 }
@@ -3351,6 +4106,8 @@ static void handle_recording_rename(int fd, const Cfg &cfg, Shared *sh,
         scores_error(fd, sh, "400 Bad Request", err);
         return;
     }
+    rename(sidecar_of(cfg.out_dir + "/" + oldn).c_str(),  // speed verdict
+           sidecar_of(cfg.out_dir + "/" + newn).c_str()); // travels along
     if (basename_of(sh->get_last_path()) == oldn)
         sh->set_last_path(cfg.out_dir + "/" + newn);
     sh->msgs.push("renamed " + oldn + " -> " + newn + " (kept forever)");
@@ -3435,6 +4192,7 @@ static void handle_recording_delete(int fd, const Cfg &cfg, Shared *sh,
         scores_error(fd, sh, "400 Bad Request", err);
         return;
     }
+    unlink(sidecar_of(cfg.out_dir + "/" + fname).c_str());
     sh->msgs.push("deleted " + fname);
     send_simple(fd, sh, "200 OK", "application/json", "{\"ok\":true}");
 }
@@ -3447,8 +4205,12 @@ static void http_client_thread(int fd, Cfg cfg, Shared *sh, HttpState *st) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
-    std::string method, path, range_hdr;
-    if (read_request(fd, method, path, &range_hdr)) {
+    std::string method, path, range_hdr, remote_user;
+    if (read_request(fd, method, path, &range_hdr, &remote_user)) {
+        // nginx stamps X-Remote-User with the logged-in basic-auth account.
+        // No header at all = the request didn't come through the proxy
+        // (127.0.0.1: SSH tunnel or the TV on the Pi itself) = the owner.
+        bool admin = remote_user.empty() || remote_user == "admin";
         std::string route = path.substr(0, path.find('?'));
         // one event per short request; the long-lived streams instrument
         // their per-frame sends instead, each on its own lane
@@ -3476,17 +4238,22 @@ static void http_client_thread(int fd, Cfg cfg, Shared *sh, HttpState *st) {
         else if (method == "POST" && route == "/recordings/delete")
             handle_recording_delete(fd, cfg, sh, path);
         else if (method == "POST" && route == "/camera") {
-            bool on = query_str(path, "on") == "1";
-            bool was = sh->cam_enabled.exchange(on);
-            if (!on && was) {
-                sh->ring.clear(); // privacy: footage before OFF is gone too
-                sh->msgs.push("camera switched OFF from the web page (buffer cleared)");
-            } else if (on && !was) {
-                sh->msgs.push("camera switched ON from the web page");
+            if (!admin) {
+                send_simple(fd, sh, "403 Forbidden", "application/json",
+                            "{\"ok\":false,\"error\":\"the camera switch is admin-only\"}");
+            } else {
+                bool on = query_str(path, "on") == "1";
+                bool was = sh->cam_enabled.exchange(on);
+                if (!on && was) {
+                    sh->ring.clear(); // privacy: footage before OFF is gone
+                    sh->msgs.push("camera switched OFF from the web page (buffer cleared)");
+                } else if (on && !was) {
+                    sh->msgs.push("camera switched ON from the web page");
+                }
+                send_simple(fd, sh, "200 OK", "application/json",
+                            on ? "{\"ok\":true,\"cam_on\":true}"
+                               : "{\"ok\":true,\"cam_on\":false}");
             }
-            send_simple(fd, sh, "200 OK", "application/json",
-                        on ? "{\"ok\":true,\"cam_on\":true}"
-                           : "{\"ok\":true,\"cam_on\":false}");
         }
         else if (method == "GET" && route == "/frame") {
             // one still frame for the CV referee (and anyone else)
@@ -3536,9 +4303,31 @@ static void http_client_thread(int fd, Cfg cfg, Shared *sh, HttpState *st) {
             send_simple(fd, sh, "200 OK", "application/json", "{\"ok\":true}");
         }
         else if (method == "GET" && route == "/status")
-            handle_status(fd, cfg, sh);
+            handle_status(fd, cfg, sh, admin);
         else if (method == "GET" && route == "/scores")
             handle_scores(fd, sh);
+        else if (method == "GET" && route == "/ko" && sh->ko && sh->scores)
+            send_simple(fd, sh, "200 OK", "application/json",
+                        sh->ko->json(sh->scores->top_names(8)));
+        else if (method == "POST" && route == "/ko/add" && sh->ko && sh->scores) {
+            std::string err;
+            bool ok = sh->ko->add(query_str(path, "stage"),
+                                  query_str(path, "a"), query_str(path, "b"),
+                                  query_str(path, "games"),
+                                  sh->scores->top_names(8), err);
+            if (ok) sh->msgs.push("knockout result: " + query_str(path, "stage") +
+                                  " " + query_str(path, "a") + " vs " +
+                                  query_str(path, "b"));
+            scores_mutation(fd, sh, ok, err);
+        }
+        else if (method == "POST" && route == "/ko/del" && sh->ko) {
+            std::string err;
+            scores_mutation(fd, sh, sh->ko->del(query_str(path, "stage"), err),
+                            err);
+        }
+        else if (method == "GET" && route == "/scores/impact" && sh->scores)
+            send_simple(fd, sh, "200 OK", "application/json",
+                        sh->scores->impact_json());
         else if (method == "GET" && route == "/scores/history" && sh->scores)
             send_simple(fd, sh, "200 OK", "application/json",
                         sh->scores->history_json());
@@ -3616,9 +4405,22 @@ static void http_client_thread(int fd, Cfg cfg, Shared *sh, HttpState *st) {
                             err);
         } else if (method == "POST" && route == "/scores/d" && sh->scores) {
             std::string err;
-            scores_mutation(fd, sh,
-                            sh->scores->set_damping(query_str(path, "value"), err),
-                            err);
+            if (!admin)
+                scores_error(fd, sh, "403 Forbidden", "damping is admin-only");
+            else
+                scores_mutation(fd, sh,
+                                sh->scores->set_damping(query_str(path, "value"),
+                                                        err),
+                                err);
+        } else if (method == "POST" && route == "/scores/x" && sh->scores) {
+            std::string err;
+            if (!admin)
+                scores_error(fd, sh, "403 Forbidden", "x is admin-only");
+            else
+                scores_mutation(fd, sh,
+                                sh->scores->set_weight_x(
+                                    query_str(path, "value"), err),
+                                err);
         }
         else if (method == "GET" && route == "/favicon.ico")
             send_str(fd, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", sh);
@@ -3905,16 +4707,28 @@ int main(int argc, char **argv) {
 
     ScoreBoard scores; // declared before sh: outlives the web client threads
     BetBoard bets;
+    KnockoutBoard ko;
     Transcoder xcode;
     Shared sh(cfg.max_frames(), (size_t)cfg.capture_fps);
     if (cfg.selftest == 0 && has_cmd("ffmpeg")) {
         sh.xcode = &xcode;
+        if (!cfg.speed_script.empty() &&
+            access(cfg.speed_script.c_str(), F_OK) == 0)
+            xcode.speed_script = cfg.speed_script;
+        else if (!cfg.speed_script.empty())
+            std::fprintf(stderr, "warning: speed script not found (%s) — "
+                                 "goal-speed analysis off (--speed-script)\n",
+                         cfg.speed_script.c_str());
         xcode.start(&sh);
-        // self-migration: convert clips that are still AVI (older saves,
-        // or a conversion that was interrupted by a shutdown)
-        for (const auto &ci : list_clips(cfg))
+        // self-migration: convert clips that are still AVI (older saves, or
+        // a conversion that was interrupted by a shutdown), and analyze any
+        // MP4 whose speed verdict is missing (analysis interrupted)
+        for (const auto &ci : list_clips(cfg)) {
             if (has_ext(ci.name, ".avi"))
                 xcode.enqueue(cfg.out_dir + "/" + ci.name);
+            else if (!xcode.speed_script.empty() && ci.speed.empty())
+                xcode.enqueue(cfg.out_dir + "/" + ci.name);
+        }
     }
     if (!cfg.no_scores && cfg.http_port > 0 && cfg.selftest == 0) {
         if (access(cfg.scores_script.c_str(), F_OK) != 0) {
@@ -3929,6 +4743,9 @@ int main(int argc, char **argv) {
             bets.file = cfg.out_dir + "/bets.tsv";
             bets.load();
             sh.bets = &bets;
+            ko.file = cfg.out_dir + "/knockout.tsv";
+            ko.load();
+            sh.ko = &ko;
         }
     }
     std::thread cap(cfg.mjpeg_file.empty() ? v4l2_capture_thread

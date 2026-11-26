@@ -11,7 +11,7 @@ tournament scoreboard.
 | `slowmo_cam.cpp` | the recorder (C++, standalone; `slowmo_cam.py` = old reference) |
 | `score_function/` | PageRank score algorithms + `compute_scores.py` bridge |
 | `deploy/slowmo-cam.service` | systemd unit (source of the installed one) |
-| `set-web-password.sh` | change the web login password |
+| `set-web-password.sh` | change a web login password (`biliardino` or `admin`) |
 
 ## Running it (systemd)
 
@@ -42,8 +42,18 @@ https://<pi-ip>/        user: biliardino   password: ~/slowmo-cam-password.txt
 nginx terminates TLS on 443 (self-signed cert, accept the one-time warning;
 TLSv1.2 + ChaCha20 pinned — the Pi has no AES hardware, ChaCha is ~11×
 faster) and proxies to the recorder on `127.0.0.1:8081`. Old
-`http://…:8080` links redirect. Change the password with
-`./set-web-password.sh`. Over SSH, tunnel instead:
+`http://…:8080` links redirect. Change a password with
+`./set-web-password.sh [biliardino|admin]`.
+
+**Two logins:** `biliardino` is the shared everyone-account;
+**`admin`** (password: `~/slowmo-cam-admin-password.txt`) additionally
+gets the **PageRank algorithm switch** and the **damping-d slider**.
+nginx forwards the logged-in account as `X-Remote-User` (a client-sent
+header is overwritten, so it can't be spoofed); requests that never
+passed nginx — SSH tunnel, the TV's localhost browser — count as admin,
+because reaching `127.0.0.1:8081` means owning the Pi.
+
+Over SSH, tunnel instead:
 `ssh -L 8081:localhost:8081 noabauma@<pi-ip>` → `http://localhost:8081`.
 **Prefer it open (no TLS/login)?** Set `--bind 0.0.0.0` in the service and
 browse `http://<pi-ip>:8081` — only do this if 443 isn't internet-exposed.
@@ -68,11 +78,27 @@ leaderboard tracks points and records in `<out-dir>/bets.tsv`.
 Endpoints: `GET /bets`, `POST /bets/open?a=X&b=Y`,
 `POST /bets/place?who=N&pick=X`, `POST /bets/cancel`.
 
-**📷 Camera ON/OFF (privacy switch):** anyone can pause recording from the
-page. OFF truly stops capture — the V4L2 device is closed, the ring buffer
-is wiped (nothing from before the press can be saved), `/save` is refused,
-and the video area shows "Camera is OFF". ON brings it back in ~2 s.
-Saved clips on disk are not affected. `POST /camera?on=0|1`.
+**📷 Camera ON/OFF (privacy switch, admin-only):** the `admin` login can
+pause recording from the page (server-gated: `POST /camera` returns 403
+for others). OFF discards every frame the moment it arrives — the ring buffer is
+wiped (nothing from before the press can be saved), nothing new is stored
+or served, `/save` and `/frame` are refused, and the video area shows
+"Camera is OFF". ON is instant. Saved clips on disk are not affected.
+`POST /camera?on=0|1`. (The device itself stays open and streaming into
+the void: the AR0234's USB bridge can return from a close+reopen as a
+zombie — and USB-resetting that zombie once oopsed the kernel — so
+close/reopen is avoided entirely.)
+
+**⚽ Goal speed:** after each save is converted to MP4, `speed/ball_speed.py`
+replays the clip in the background (~40 s, nice'd): it finds the moving
+ball inside the calibrated playfield, and if the trajectory dies in a goal
+mouth without bouncing back out, the clip is a **goal** — the shot's speed
+lands in `<clip>.speed.json`, shows up green in the recordings list and
+pops up in the player at the goal moment. No goal, occluded view or a
+moved camera (background no longer matches `speed/ref_bg.jpg`, re-store it
+with `ball_speed.py calibrate <clip>`) = honest silence instead of a made-up
+number. Speeds assume a 1200×680 mm playfield (`table_mm` in
+`speed/speed_cal.json`) — tape-measure it once for exact numbers.
 
 **Slow link (VPN/weak WiFi)?** The full stream is ~24 Mbit/s. Pick a lower
 rate in the **fps selector** next to Live (remembered per browser); slow
@@ -92,14 +118,43 @@ Rankings switchable between **bias PageRank**
 (`page_rank_biliardino_algorithm_bias.py`, baseline ∝ games played) and
 **classic PageRank** (`page_rank_biliardino_algorithm.py`). The Python files
 are the single source of truth — edit them and the board follows
-(`recursive_deletion` is deliberately not applied mid-tournament). The
-damping factor defaults to 0.85 and is settable via the API only
-(`POST /scores/d`, not persisted).
+(`recursive_deletion` is deliberately not applied mid-tournament).
+A third ranking, **weighted bias**, runs the bias algorithm on a
+goal-difference-weighted matrix: each match's edge weight is
+`1 + x·|totals_A − totals_B| / (games·10)` — the win itself always earns
+the base credit, and hyperparameter `x ∈ [0, 10)` (`POST /scores/x`,
+0 = plain binary) tunes how much a dominant goal difference adds on top
+(see `score_function/README.md`). The bias/weighted/classic switch, the
+damping-d slider (default 0.85) and the x input are visible to the
+`admin` login only and admin-gated server-side; neither d nor x is
+persisted.
 
-One big group; a match is **best of three** to 10; **each pair plays at most
-once**. Enter *team A*, *team B*, game scores from A's view
-(`10-9, 10-4` or `10-1, 5-10, 10-9`) — the winner is derived, incomplete
-best-of-threes and rematches are rejected. New names create teams
+**⚔ Knockout (top 8):** the bracket below the camera view seeds the
+current top 8 of the bias ranking (1v8, 4v5, 3v6, 2v7) and stays **live**
+— teams can still move in and out — until the **first result is entered,
+which freezes the seeding** into `<out-dir>/knockout.tsv`. Click a match
+to enter its game scores (same best-of-three syntax as group matches;
+click again to edit, 🗑 deletes — deleting the last result un-freezes).
+Winners advance automatically to the semis, final and the 🏆.
+It is a **double elimination**: the winners' bracket runs QF → SF →
+winners final (`f`); below it the **losing tree** gives everyone a road
+back. The four QF losers pair up (loser QF1 vs loser QF2, loser QF3 vs
+loser QF4), the winners meet the SF losers **crossed** (winner LR1 vs
+loser SF2, winner LR2 vs loser SF1 — nobody rematches the team that just
+beat them), those winners play the losers semi-final (`p3`), and its
+winner meets the **loser of the winners final** in the losers final
+(`lf`) — the loser there is 🥉 3rd, the winner climbs into the **grand
+final** (`gf`) against the winners-final winner for 🏆 and 🥈.
+Endpoints: `GET /ko`,
+`POST /ko/add?stage=qf1..qf4|sf1|sf2|f|lr1|lr2|lq1|lq2|p3|lf|gf&a=X&b=Y&games=…`,
+`POST /ko/del?stage=X`. Knockout results live outside the group ranking —
+they never touch the PageRank matrix.
+
+One big group; **each pair plays at most once**. Enter *team A*, *team B*,
+game scores from A's view (`10-9, 10-4` or `7-5, 4-7, 11-9`) — each game
+goes to whoever scored more (play to 10, to 7, or deuce — any non-tied
+score counts), the match to whoever won more games; tied matches and
+rematches are rejected. New names create teams
 (**Add team** also works); click a team row for its match history, per-match
 ✎ edit / 🗑 delete, **rename**, and **Delete team**. **Undo** removes the
 last match. Below the table: head-to-head **matrix + directed graph**.
@@ -171,6 +226,7 @@ replay · `q` quit.
 --scores-script PATH python bridge for the scoreboard
 --scores-file PATH   tournament state (default <out-dir>/tournament.tsv)
 --no-scores          disable the web scoreboard
+--speed-script PATH  goal/ball-speed analyzer ("" disables)
 ```
 
 ## Self-test & troubleshooting
